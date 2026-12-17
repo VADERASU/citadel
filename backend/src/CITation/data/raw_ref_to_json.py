@@ -7,7 +7,13 @@ from typing import Literal
 
 from .datatypes import PaperMetadata
 from .matching import align_names, can_be_one_person, ids_printed, is_same_work
-from .normalize import name_parts, normalize_doi, normalize_name, normalize_orcid
+from .normalize import (
+    name_parts,
+    normalize_doi,
+    normalize_name,
+    normalize_orcid,
+    normalize_year,
+)
 from .gpt_abstract import fetch_abstract
 from .openalex import OpenAlexClient, work_abstract, work_authors, work_refs, work_venue
 from .semantic_scholar import SemanticScholarClient
@@ -431,7 +437,9 @@ class PaperProcessor:
                 s2.get("authors") or [],
                 work_authors(oa) if oa else [],
             ),
-            "year": s2.get("year") or oa.get("publication_year") or parsed.get("year"),
+            "year": normalize_year(
+                s2.get("year") or oa.get("publication_year") or parsed.get("year")
+            ),
             "venue": parsed.get("venue") or s2.get("venue") or oa_venue,
             "raw_venue": parsed.get("raw_venue")
             or s2.get("venue")
@@ -575,16 +583,17 @@ class PaperProcessor:
                     citation_index.setdefault(pid, key)
                 ref["citation_key"] = key
 
-        # The manuscript under review.
+        # The manuscript under review. Its year comes from the upload form, as text.
+        manuscript_year = normalize_year(manuscript["year"])
         citations["citation-0"] = {
             "citation_key": "citation-0",
             "cite_number": 0,
             "author": manuscript_authors,
             "venue": None,
-            "year": manuscript["year"],
+            "year": manuscript_year,
             "title": manuscript["title"],
             "source": _source_str(
-                manuscript["authors"], manuscript["title"], None, manuscript["year"]
+                manuscript["authors"], manuscript["title"], None, manuscript_year
             ),
             "hop": 0,
         }

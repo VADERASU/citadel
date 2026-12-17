@@ -26,11 +26,15 @@ const prepareAuthorGraph = (graph, authors, includeNode) => {
   return data;
 };
 
+// The All Cited Authors modal fills the window's height, less its title and footer.
+const AUTHOR_MODAL_BODY_HEIGHT = 'calc(100vh - 150px)';
+
 export const OverviewCard = ({
   anomalous,
   author,
   venue,
   citation,
+  allCitations,
   authorGraphDataRaw,
   anomalousColorScheme
 }) => {
@@ -263,14 +267,14 @@ export const OverviewCard = ({
                 title="All Cited Authors"
                 open={isModalVisible}
                 onCancel={handleCancel}
-                width={1400}
+                width="calc(100vw - 32px)" // As wide as the window: the matrix needs the room.
                 destroyOnClose={true}
                 style={{
-                  top: 20
+                  top: 16
                 }}
                 footer={[
                   <Radio.Group 
-                    defaultValue="matrix" 
+                    value={autherGraphFlag} 
                     buttonStyle="solid" 
                     key='radio-group-overview'
                     onChange={(e) => setAuthorGraphFlag(e.target.value)}
@@ -281,9 +285,10 @@ export const OverviewCard = ({
                 ]}
                 >
                     <div style={{ display: 'flex', flexDirection: 'row' }}>
-                    <List
+                    {/* The matrix names every author in its rows, so the list is only shown beside the graph. */}
+                    {autherGraphFlag === 'graph' && <List
                       style={{
-                      height: 930,
+                      height: AUTHOR_MODAL_BODY_HEIGHT,
                       overflow: 'auto',
                       width: '20%', // Narrow the List
                       marginRight: '10px' // Add some space between List and AdjacencyMatrixPanel
@@ -311,11 +316,11 @@ export const OverviewCard = ({
                         </List.Item>
                       </Popover>
                       )}
-                    />
+                    />}
                       <div
                         style={{
-                          width: '80%',
-                          height: 930,
+                          width: autherGraphFlag === 'graph' ? '80%' : '100%',
+                          height: AUTHOR_MODAL_BODY_HEIGHT,
                           overflow: 'auto'
                         }}
                       >
@@ -330,6 +335,7 @@ export const OverviewCard = ({
                           graphData={adjacencyMatrixData}
                           author={author}
                           citation={citation}
+                          allCitations={allCitations}
                         />}
                       </div>
                     </div>

@@ -282,7 +282,7 @@ def test_enrichment_without_a_matching_work_keeps_the_reference(processor, monke
     [paper] = processor.enrich_paper_data([ref])
 
     assert paper["could_not_find"]
-    assert paper["year"] == "2011"
+    assert paper["year"] == 2011
     assert _authors(processor, paper["author"]) == [("Daniel Kahneman", "Daniel Kahneman")]
 
 

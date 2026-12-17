@@ -5,14 +5,7 @@ import re
 from collections import defaultdict
 from difflib import SequenceMatcher
 
-from .normalize import fold, name_parts, normalize_doi
-
-
-def _year(value):
-    try:
-        return int(str(value).strip()[:4])
-    except (TypeError, ValueError):
-        return None
+from .normalize import fold, name_parts, normalize_doi, normalize_year
 
 
 def _authors_overlap(ref_names, names):
@@ -56,7 +49,7 @@ def is_same_work(ref, title, authors, year):
     if ref_authors and authors:
         return (close or contained) and _authors_overlap(ref_authors, authors)
 
-    ref_year, hit_year = _year(ref.get("year")), _year(year)
+    ref_year, hit_year = normalize_year(ref.get("year")), normalize_year(year)
     return close and (
         ref_year is None or hit_year is None or abs(ref_year - hit_year) <= 1
     )

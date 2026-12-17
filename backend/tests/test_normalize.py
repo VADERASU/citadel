@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from CITation.data.normalize import normalize_doi
+from CITation.data.normalize import normalize_doi, normalize_year
 from CITation.anomalies import gpt_relevance
 
 
@@ -23,6 +23,26 @@ def test_normalize_doi_variants_match(raw):
 @pytest.mark.parametrize("raw", [None, "", "https://doi.org/"])
 def test_normalize_doi_empty(raw):
     assert normalize_doi(raw) is None
+
+
+@pytest.mark.parametrize(
+    "raw, year",
+    [
+        (2016, 2016),
+        ("2016", 2016),
+        (" 2016 ", 2016),
+        ("2016a", 2016),
+        ("2016-03-01", 2016),
+        (None, None),
+        ("", None),
+        ("n.d.", None),
+        ("in press", None),
+        ("16", None),
+        (True, None),
+    ],
+)
+def test_normalize_year(raw, year):
+    assert normalize_year(raw) == year
 
 
 @pytest.mark.parametrize(

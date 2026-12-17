@@ -120,3 +120,34 @@ def test_hop2_reference_reuses_known_paper_and_its_venue(monkeypatch):
     assert entities["authors"] == [
         {"id": a, "raw_name": "Ann Lee", "standardized_name": "Ann Lee", "orcid": None}
     ]
+
+
+def test_years_are_ints_whatever_the_source(monkeypatch):
+    # The parse gives years as text, S2 and OpenAlex as ints; the Overview's
+    # year chart groups by value, so '2016' and 2016 would be two bars.
+    monkeypatch.setenv("S2_API_KEY", "test")
+    pp = PaperProcessor()
+    parsed_only = pp._merge_data(
+        {"title": "Not indexed", "year": "2016", "abstract": "A.", "ref_id": 1}
+    )
+    from_s2 = pp._merge_data(
+        {"title": "Indexed", "year": "2015", "abstract": "A.", "ref_id": 2},
+        {"title": "Indexed", "year": 2016, "authors": []},
+    )
+    undated = pp._merge_data(
+        {"title": "Undated", "year": "n.d.", "abstract": "A.", "ref_id": 3}
+    )
+    assert parsed_only["could_not_find"]
+    assert [p["year"] for p in (parsed_only, from_s2, undated)] == [2016, 2016, None]
+
+    _, entities = pp.assign_entity_keys(
+        [parsed_only, from_s2, undated],
+        {"title": "M", "authors": ["Ann Lee"], "year": "2026"},
+    )
+    years = {k: c["year"] for k, c in entities["citations"].items()}
+    assert years == {
+        "citation-0": 2026,
+        "citation-1": 2016,
+        "citation-2": 2016,
+        "citation-3": None,
+    }

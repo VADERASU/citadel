@@ -40,6 +40,18 @@ def normalize_orcid(orcid):
     return orcid.strip().rstrip("/").rsplit("/", 1)[-1].upper() or None
 
 
+def normalize_year(year):
+    """2016, '2016', ' 2016 ', '2016a' and '2016-03-01' -> 2016; None, '', 'n.d.' -> None.
+
+    S2 and OpenAlex give years as ints, the PDF parse as strings; the frontend
+    groups citations by year, so every year is an int or None.
+    """
+    if year is None or isinstance(year, bool):
+        return None
+    match = re.match(r"\s*(\d{4})(?!\d)", str(year))
+    return int(match.group(1)) if match else None
+
+
 def normalize_name(name):
     """Case/whitespace-insensitive key for name matching."""
     return " ".join(name.split()).casefold() if name else None

@@ -40,6 +40,9 @@ function App() {
     const [isProcessed, setIsProcessed] = useState(false);
 
     const [citation, setCitation] = useState([]);
+    // Every paper the analysis found (the manuscript, its references and theirs),
+    // so the author matrix can show which papers are behind each count.
+    const [allCitations, setAllCitations] = useState([]);
     const [anomalous, setAnomalous] = useState([]);
     const [author, setAuthor] = useState([]);
     const [venue, setVenue] = useState([]);
@@ -170,7 +173,8 @@ function App() {
                 const anomalousRaw = results.anomalous;
                 const authorGraphRaw = results.authorGraph;
 
-                const citationsList = citationRaw.filter(e => e.hop === 1 && e.has_issue);
+                // The manuscript's references, flagged or not.
+                const citationsList = citationRaw.filter(e => e.hop === 1);
 
                 const anomalousList = anomalousRaw.identifiedIssue;
                 anomalousList.forEach((e) => { e.filter = false; });
@@ -180,6 +184,7 @@ function App() {
                 setAuthor(authorRaw);
                 setVenue(venueRaw);
                 setCitation(citationsList);
+                setAllCitations(citationRaw);
                 setAuthorGraph(authorGraphRaw);
 
                 // Track papers missing abstracts
@@ -401,6 +406,7 @@ function App() {
                                 author={author}
                                 venue={venue}
                                 citation={citation}
+                                allCitations={allCitations}
                                 authorGraphDataRaw={authorGraph}
                                 anomalousColorScheme={anomalousColorScheme}
                             />
