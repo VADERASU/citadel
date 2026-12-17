@@ -3,18 +3,11 @@ OUTPUT_DIR := outputs
 
 MARKDOWNS := $(patsubst documents/%.pdf,$(OUTPUT_DIR)/%,$(PDFS))
 
-.PHONY: all extract clean process_references
+.PHONY: all extract clean
 
-all: extract process_references
+all: extract
 	@echo "All tasks completed successfully."
 
-$(OUTPUT_DIR)/references_processed: $(MARKDOWNS)
-	@echo "Processing references..."
-	python process_references.py --kwargs read_dir=$(OUTPUT_DIR)
-	@touch $@
-
-process_references: $(OUTPUT_DIR)/references_processed
-	
 $(OUTPUT_DIR)/%: documents/%.pdf
 	marker_single --output_dir $(OUTPUT_DIR) --output_format markdown $<
 	@echo "Extraction complete. JSON and Markdown files created for $<"

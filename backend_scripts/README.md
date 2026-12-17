@@ -1,5 +1,13 @@
 # Citation Processing Pipeline
 
+> **The scripts described here have been removed.** This page documents the
+> standalone pipeline that came before the web app. The app's pipeline in
+> [`backend/src/CITation/`](../backend/src/CITation/) replaces it, so these
+> scripts are no longer in this folder and the run commands below no longer
+> work. To read a script, take it from git history: `extractor.py` was removed
+> in commit `90a39f1` and the rest in `bd84441`, so for example
+> `git show bd84441^:backend_scripts/raw_ref_to_json.py`.
+
 This project processes a PDF research paper to extract references, enrich them with metadata, summarize cited papers, assess citation relevance, locate citations in the PDF, fetch second-hop references, and generate structured JSON outputs (citations, authors, venues).
 
 ---
@@ -39,10 +47,6 @@ This project processes a PDF research paper to extract references, enrich them w
 Run the scripts **in the following order** to ensure proper data flow:
 
 ### 1. `extractor.py`
-
-```Makefile
-make extractor
-```
 
 - Converts `test.pdf` to Markdown and JSON using the `marker` CLI tool.
 - **Input**: `test.pdf`
