@@ -1,4 +1,4 @@
-from typing import TypedDict, List
+from typing import NotRequired, TypedDict, List
 
 # TODO: type the rest of the input / output in the pipeline!
 # use pydantic to validate?
@@ -22,3 +22,5 @@ class ParsedReference(TypedDict):
     doi: str | None
     abstract: str | None
     ref_id: str | int | None
+    # The bibliography entry as the PDF prints it, when the parser keeps it.
+    raw_reference: NotRequired[str | None]

@@ -80,7 +80,11 @@ def extract_references_with_grobid(
             "POST",
             url,
             files={"input": ("paper.pdf", pdf_content, "application/pdf")},
-            data={"consolidateCitations": "1", "includeRawCitations": "1"},
+            # 2: look references up in CrossRef but only add the DOI. With 1,
+            # GROBID also replaces the parsed title and authors with CrossRef's,
+            # even when it matched the wrong work, which would leave nothing
+            # from the PDF to check the DOI's record against.
+            data={"consolidateCitations": "2", "includeRawCitations": "1"},
             timeout=GROBID_TIMEOUT,
             cache_statuses=(200, 204),
         )
@@ -184,6 +188,7 @@ def parse_tei_references(
                 label_ref_id = label_map[xml_id]
 
         ref = parse_single_bibl_struct(bibl, label_ref_id or idx)
+        ref["raw_reference"] = raw_cite_text
         parsed_refs.append(ref)
 
         if raw_cite_text:
@@ -415,6 +420,92 @@ def _parse_page_dimensions(root: ET.Element) -> dict[int, dict]:
     return dims
 
 
+# Most a caption's first line sits above or below its figure, in points.
+CAPTION_GAP = 24
+_FIGURE_WORD = re.compile(r"\b(?:fig(?:ure)?s?\.?)\s*$", re.IGNORECASE)
+_TEI = "{http://www.tei-c.org/ns/1.0}"
+
+
+def _remove_misplaced_captions(root: ET.Element) -> None:
+    """Take figure captions that GROBID put in the body text back out.
+
+    GROBID sometimes reads a caption as body text: the figure is left with no
+    caption and the caption ("Fig. 1. ...") ends the paragraph it interrupts,
+    often mid-sentence. Such a caption's "Fig. N" reference sits just above
+    or below the figure's image; an in-text "Fig. N" does not. The caption is
+    cut from its "Fig." to the end of the paragraph.
+    """
+    images = []
+    for figure in root.iter(f"{_TEI}figure"):
+        caption = figure.find("tei:figDesc", TEI_NS)
+        graphic = figure.find("tei:graphic", TEI_NS)
+        if graphic is not None and (
+            caption is None or not "".join(caption.itertext()).strip()
+        ):
+            images += _parse_coord_boxes(graphic.get("coords", ""))
+    if not images:
+        return
+
+    def by_an_image(ref):
+        for box in _parse_coord_boxes(ref.get("coords", ""))[:1]:
+            for image in images:
+                gap = max(
+                    box["y"] - (image["y"] + image["height"]),
+                    image["y"] - (box["y"] + box["height"]),
+                )
+                if (
+                    image["page"] == box["page"]
+                    and box["x"] < image["x"] + image["width"]
+                    and image["x"] < box["x"] + box["width"]
+                    and 0 <= gap <= CAPTION_GAP
+                ):
+                    return True
+        return False
+
+    for paragraph in list(root.iter(f"{_TEI}p")):
+        children = list(paragraph)
+        for i, child in enumerate(children):
+            if child.tag != f"{_TEI}ref" or child.get("type") != "figure":
+                continue
+            before = (children[i - 1].tail if i else paragraph.text) or ""
+            figure_word = _FIGURE_WORD.search(before)
+            if not figure_word or not by_an_image(child):
+                continue
+            before = before[: figure_word.start()]
+            if i:
+                children[i - 1].tail = before
+            else:
+                paragraph.text = before
+            for caption_part in children[i:]:
+                paragraph.remove(caption_part)
+            break
+
+
+def _join_split_paragraphs(root: ET.Element) -> None:
+    """Join a paragraph that stops mid-sentence to the next one when that one
+    starts in lowercase: GROBID splits paragraphs at page breaks and at
+    figures (see _remove_misplaced_captions)."""
+    for parent in list(root.iter()):
+        children = list(parent)
+        kept = None
+        for child in children:
+            if child.tag != f"{_TEI}p":
+                kept = None
+                continue
+            text = (child.text or "").lstrip()
+            ends = "".join(kept.itertext()).rstrip() if kept is not None else ""
+            if ends and ends[-1] not in ".!?:;" and text[:1].islower():
+                last = list(kept)
+                if last:
+                    last[-1].tail = (last[-1].tail or "").rstrip() + " " + text
+                else:
+                    kept.text = (kept.text or "").rstrip() + " " + text
+                kept.extend(list(child))
+                parent.remove(child)
+            else:
+                kept = child
+
+
 def _flatten_paragraph(elem: ET.Element):
     """Walk an element in document order, yielding (kind, payload) tuples.
 
@@ -464,6 +555,8 @@ def parse_citation_mentions(tei_xml: str) -> dict[int, list[dict]]:
         return {}
 
     page_dims = _parse_page_dimensions(root)
+    _remove_misplaced_captions(root)
+    _join_split_paragraphs(root)
 
     # Walk every paragraph; for each <ref type="bibr"> inside, compute the
     # character offset into the paragraph text and harvest the bbox. We do

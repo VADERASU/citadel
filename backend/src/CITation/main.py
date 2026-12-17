@@ -392,12 +392,12 @@ async def analyze_pdf(paper_metadata, contents, progress):
 
     t0 = time()
     edge_counts = await asyncio.to_thread(author_citation_counts, citations)
-    author_rings = await asyncio.to_thread(find_citation_rings, edge_counts, citations)
+    author_rings = await asyncio.to_thread(find_citation_rings, citations)
 
     # One id sequence for every check, so issue ids are unique.
     issue_ids = IssueIds()
     anomalous_data = await asyncio.to_thread(
-        find_anomalies, enriched, author_rings, citations, issue_ids
+        find_anomalies, enriched, author_rings, citations, issue_ids, authors
     )
 
     ag = await asyncio.to_thread(build_author_graph, edge_counts, citations)

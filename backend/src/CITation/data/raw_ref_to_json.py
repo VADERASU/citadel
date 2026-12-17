@@ -1,9 +1,13 @@
 import logging
 import uuid
+from collections import defaultdict
+from functools import cache
+from itertools import combinations
 from typing import Literal
 
 from .datatypes import PaperMetadata
-from .normalize import normalize_doi, normalize_name, normalize_orcid
+from .matching import align_names, can_be_one_person, ids_printed, is_same_work
+from .normalize import name_parts, normalize_doi, normalize_name, normalize_orcid
 from .gpt_abstract import fetch_abstract
 from .openalex import OpenAlexClient, work_abstract, work_authors, work_refs, work_venue
 from .semantic_scholar import SemanticScholarClient
@@ -44,6 +48,26 @@ def _source_str(author_names, title, venue, year):
     ) or "Unknown"
     parts = [f'"{title or "Unknown title"}"', venue, year]
     return f"{authors.rstrip('.')}. " + ", ".join(str(x) for x in parts if x) + "."
+
+
+def _is_s2_record_of(ref, record):
+    """Whether an S2 paper record is the work a parsed reference describes."""
+    return is_same_work(
+        ref,
+        record.get("title"),
+        [a.get("name") for a in record.get("authors") or [] if a],
+        record.get("year"),
+    )
+
+
+def _is_openalex_work_of(ref, work):
+    """Whether an OpenAlex work is the work a parsed reference describes."""
+    return is_same_work(
+        ref,
+        work.get("title") or work.get("display_name"),
+        [a["name"] for a in work_authors(work)],
+        work.get("publication_year"),
+    )
 
 
 # Records the papers whose outbound references could not be retrieved.
@@ -129,28 +153,41 @@ class PaperProcessor:
         return key
 
     def _merge_authors(self, parsed_authors, s2_authors, openalex_authors):
-        """Resolve a paper's author list to entity keys.
+        """Resolve a paper's author list to entity keys, each key once.
 
-        Names and ids come from S2 when it has authors, else OpenAlex. PDF names
-        (raw_name) are paired by position: the bibliography lists the same authors
-        in the same order, possibly truncated. OpenAlex ORCIDs fill gaps in S2
-        authors only when both lists are the same length; otherwise positions may
-        not line up and an ORCID could be attached to the wrong person, which would
-        then merge two different people.
+        When S2 or OpenAlex has the paper, its author list is the paper's:
+        names and ids from S2 when it has authors, else OpenAlex. A PDF name
+        becomes the raw_name of the API author it names (align_names), and PDF
+        names that name no API author are dropped. Pairing by position instead
+        would go wrong whenever the PDF parse splits or shifts names
+        ('Parveen Azam Ali' -> 'Parveen Azam', 'Ali'), giving every later
+        author the wrong raw_name and turning leftover names into authors who
+        don't exist. OpenAlex ORCIDs fill gaps in S2 authors the same way, by
+        name, since an ORCID on the wrong person would merge two people.
+        Without an API author list, the PDF names are the authors.
         """
-        api_authors = s2_authors or openalex_authors
-        orcid_fill = (
-            openalex_authors
-            if s2_authors and len(openalex_authors) == len(s2_authors)
-            else []
+        api_authors = [a or {} for a in s2_authors or openalex_authors]
+        if not api_authors:
+            keys = [
+                self._resolve_author(raw_name=name)
+                for name in parsed_authors
+                if name and name.strip()
+            ]
+            return list(dict.fromkeys(keys))
+
+        api_names = [a.get("name") for a in api_authors]
+        raw_for = align_names(api_names, parsed_authors)
+        orcid_for = (
+            align_names(api_names, [a.get("name") for a in openalex_authors])
+            if s2_authors
+            else {}
         )
         keys = []
-        for i in range(max(len(parsed_authors), len(api_authors))):
-            raw_name = parsed_authors[i] if i < len(parsed_authors) else None
-            api = (api_authors[i] if i < len(api_authors) else None) or {}
+        for i, api in enumerate(api_authors):
+            raw_name = parsed_authors[raw_for[i]] if i in raw_for else None
             orcid = (api.get("externalIds") or {}).get("ORCID") or api.get("orcid")
-            if not orcid and i < len(orcid_fill):
-                orcid = orcid_fill[i].get("orcid")
+            if not orcid and i in orcid_for:
+                orcid = openalex_authors[orcid_for[i]].get("orcid")
             if not (api.get("name") or raw_name):
                 continue
             keys.append(
@@ -161,7 +198,133 @@ class PaperProcessor:
                     orcid=orcid,
                 )
             )
-        return keys
+        return list(dict.fromkeys(keys))
+
+    def _merge_duplicate_authors(self, author_lists):
+        """Merge author entities that are one person under several keys.
+
+        One person can get a key per paper: S2 can give them several author
+        ids ('Andrew Head' has two), and sources spell names differently
+        ('V. Lai', 'Vivian Lai'). Two entities are merged when their names can
+        be one person's (can_be_one_person) and both have written with some
+        same co-author; a name alone isn't enough ('Qian Yang' names several
+        people). Entities with different ORCIDs, or listed together on one
+        paper, are never merged, and each name in a merged entity must be
+        compatible with every other, so 'C. Chen' can't join 'Cha-Cha Chen'
+        to 'Chaomei Chen'. A merge can give other entities a co-author in
+        common, so this repeats until nothing merges.
+
+        ``author_lists`` are the author key lists of every paper; they are
+        rewritten in place. Returns how many entities were merged into others.
+        """
+        order = {key: i for i, key in enumerate(self.author_map)}
+        merged = 0
+        while True:
+            papers = defaultdict(set)  # author key -> indices in author_lists
+            for i, keys in enumerate(author_lists):
+                for key in keys:
+                    if key in self.author_map:
+                        papers[key].add(i)
+            name = {key: self.author_map[key]["name"] for key in papers}
+
+            def papers_of(keys):
+                return set().union(*(papers[key] for key in keys))
+
+            @cache
+            def coauthors(key):
+                return set().union(*(author_lists[i] for i in papers[key])) - {key}
+
+            # Only names with the same surname and first initial can match.
+            by_name = defaultdict(list)
+            for key in papers:
+                parts = name_parts(name[key])
+                if parts.surname and parts.given:
+                    by_name[parts.surname, parts.given[0][0]].append(key)
+            candidates = []
+            for keys in by_name.values():
+                for a, b in combinations(keys, 2):
+                    if not can_be_one_person(name[a], name[b]):
+                        continue
+                    if shared := len(coauthors(a) & coauthors(b)):
+                        spelled_apart = normalize_name(name[a]) != normalize_name(name[b])
+                        candidates.append((-shared, spelled_apart, order[a], order[b], a, b))
+
+            # Join clusters, most shared co-authors first, then names spelled
+            # alike first: an 'R. Arora' joins another 'R. Arora' rather than
+            # a 'Rohit Arora'. A cluster is named by its oldest key, which the
+            # others are merged into.
+            members = {key: [key] for key in papers}
+            for *_, a, b in sorted(candidates):
+                ma, mb = members[a], members[b]
+                if ma is mb or papers_of(ma) & papers_of(mb):
+                    continue
+                orcids = {self.author_map[key]["orcid"] for key in ma + mb}
+                if len(orcids - {None}) > 1:
+                    continue
+                if not all(can_be_one_person(name[x], name[y]) for x in ma for y in mb):
+                    continue
+                joined = sorted(ma + mb, key=order.get)
+                for key in joined:
+                    members[key] = joined
+
+            into = {key: keys[0] for key, keys in members.items() if keys[0] != key}
+            if not into:
+                return merged
+            merged += len(into)
+            for keep in set(into.values()):
+                record = self.author_map[keep]
+                names = [record["name"]]
+                for key in members[keep][1:]:
+                    other = self.author_map.pop(key)
+                    names.append(other["name"])
+                    for field in ("raw_name", "s2_id", "orcid"):
+                        record[field] = record[field] or other[field]
+                # The fullest spelling: 'David B. Allison' over 'D. B. Allison'.
+                record["name"] = max(
+                    names, key=lambda n: (len("".join(name_parts(n).given)), len(n))
+                )
+            for keys in author_lists:
+                keys[:] = list(dict.fromkeys(into.get(key, key) for key in keys))
+            for index in (
+                self.orcid_to_author,
+                self.s2_to_author,
+                self.name_to_author,
+                self.raw_name_to_author,
+            ):
+                for n, key in index.items():
+                    index[n] = into.get(key, key)
+
+    def _s2_title_match(self, paper):
+        """S2's record for a parsed reference, found by title, or None.
+
+        S2's title match endpoint returns its closest title even when the
+        paper itself isn't in S2, so the hit is kept only if it is the same
+        work (is_same_work).
+        """
+        title = paper["title"]
+        paper_id = self.s2.search_title(title)
+        if not paper_id:
+            logger.debug("No Semantic Scholar title match for %r.", title)
+            return None
+        record = self.s2.get_paper(paper_id)
+        if record and _is_s2_record_of(paper, record):
+            return record
+        logger.debug(
+            "Rejected Semantic Scholar match %r for %r: not the same work.",
+            (record or {}).get("title"),
+            title,
+        )
+        return None
+
+    def _openalex_title_match(self, paper):
+        """OpenAlex's work for a parsed reference, found by title, or None.
+
+        Takes the best of the top few title matches that is the same work
+        (is_same_work).
+        """
+        return self.openalex.search_title(
+            paper["title"], accept=lambda work: _is_openalex_work_of(paper, work)
+        )
 
     # process papers leads here, start of the processing
     def enrich_paper_data(self, parsed_data, progress_fn=None):
@@ -191,6 +354,19 @@ class PaperProcessor:
             # Check if we already have S2 data from batch lookup
             ref_id = paper.get("ref_id")
             s2_data = batch_results.get(ref_id)
+            openalex_batch = openalex_batch_results.get(ref_id)
+
+            if not ids_printed(paper):
+                # GROBID's CrossRef lookup or the LLM parse supplied the DOI or
+                # arXiv id, and can pick another work's: keep what it found only
+                # if it is the same work, and the id only if something is.
+                if s2_data and not _is_s2_record_of(paper, s2_data):
+                    s2_data = None
+                if openalex_batch and not _is_openalex_work_of(paper, openalex_batch):
+                    openalex_batch = None
+                if not (s2_data or openalex_batch):
+                    logger.debug("Dropping unverified DOI/arXiv id of paper %s.", i)
+                    paper = {**paper, "doi": None, "arxiv_id": None}
 
             # Fall back to title search if batch lookup didn't find it
             if s2_data:
@@ -199,18 +375,7 @@ class PaperProcessor:
                 logger.debug(
                     "Searching Semantic Scholar for paper %s with title: %s", i, title
                 )
-                # this gets the paper id from semantic scholar, but we need to hit their API again for the rest of the metadata.
-                paper_id = self.s2.search_title(title)
-
-                if paper_id:
-                    logger.debug("Found paper ID %s for paper %s", paper_id, i)
-                    s2_data = self.s2.get_paper(paper_id)
-                else:
-                    logger.debug(
-                        "No paper found in Semantic Scholar for paper %s with title: %s",
-                        i,
-                        title,
-                    )
+                s2_data = self._s2_title_match(paper)
 
             # Use OpenAlex when S2 found nothing, has no references, or lacks ORCIDs.
             needs_openalex = (
@@ -223,9 +388,7 @@ class PaperProcessor:
             )
             openalex_data = None
             if needs_openalex:
-                openalex_data = openalex_batch_results.get(
-                    ref_id
-                ) or self.openalex.search_title(title)
+                openalex_data = openalex_batch or self._openalex_title_match(paper)
             if not (s2_data or openalex_data):
                 logger.debug("No data found for paper %s on S2 or OpenAlex.", i)
             enriched.append(self._merge_data(paper, s2_data, openalex_data))
@@ -321,11 +484,29 @@ class PaperProcessor:
         reference that matches a known paper reuses its key). The manuscript
         itself is added as citation-0 (hop 0); its authors are resolved through
         the same indices as everyone else, so a manuscript author who also
-        appears in a reference gets a single key.
+        appears in a reference gets a single key. Then authors who are one
+        person under several keys are merged (_merge_duplicate_authors), and
+        the author list keeps only authors some citation names.
 
         Returns (papers_by_ref_id, entities) where entities is
         {"citations": {key: citation}, "authors": [author], "venues": [venue]}.
         """
+        manuscript_authors = [
+            self._resolve_author(name=name, raw_name=name)
+            for name in manuscript["authors"]
+            if name and name.strip()
+        ]
+        self._merge_duplicate_authors(
+            [manuscript_authors]
+            + [paper.setdefault("author", []) for paper in enriched]
+            + [
+                ref.setdefault("author", [])
+                for paper in enriched
+                for ref in paper.get("enriched_references") or []
+                if ref
+            ]
+        )
+
         citations = {}
         venue_names = {}  # venue name -> venue key
         citation_index = {}  # (id_type, value) -> citation key
@@ -395,11 +576,6 @@ class PaperProcessor:
                 ref["citation_key"] = key
 
         # The manuscript under review.
-        manuscript_authors = [
-            self._resolve_author(name=name, raw_name=name)
-            for name in manuscript["authors"]
-            if name and name.strip()
-        ]
         citations["citation-0"] = {
             "citation_key": "citation-0",
             "cite_number": 0,
@@ -413,6 +589,9 @@ class PaperProcessor:
             "hop": 0,
         }
 
+        # An author can be on no citation: a hop-2 reference that is a known
+        # paper reuses that paper's citation, and its own author keys go unused.
+        named = {key for c in citations.values() for key in c.get("author") or []}
         authors = [
             {
                 "id": author_id,
@@ -421,6 +600,7 @@ class PaperProcessor:
                 "orcid": author["orcid"],
             }
             for author_id, author in self.author_map.items()
+            if author_id in named
         ]
         venues = [
             {"id": key, "standardized_name": name, "type": _venue_type(name)}

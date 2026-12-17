@@ -7,8 +7,8 @@ def author_citation_counts(citations):
     """How often each author cites each other author.
 
     Returns {(citing author, cited author): count}, counting one per
-    (citing paper, cited paper, author pair), in first-seen order. Both the
-    frontend's author graph and citation ring detection are built from this.
+    (citing paper, cited paper, author pair), in first-seen order. The
+    frontend's author graph is built from this.
     """
     citation_to_authors = {key: c["author"] for key, c in citations.items()}
     counts = defaultdict(int)

@@ -90,17 +90,24 @@ class OpenAlexClient:
         response.raise_for_status()
         return response.json()
 
-    def search_title(self, title):
-        """Best title match, or None."""
+    def search_title(self, title, accept=None):
+        """Best title match, or None.
+
+        With ``accept``, a function of a work, the best of the top few matches
+        that it accepts: the top match for a generic title is often another
+        work with the same title.
+        """
         logger.debug("Fetching OpenAlex details for title: %s", title)
         try:
-            data = self._get({"filter": f"title.search:{title}", "per-page": 1})
+            per_page = 5 if accept else 1
+            data = self._get({"filter": f"title.search:{title}", "per-page": per_page})
             if data is None:
                 return None
-            if data.get("results"):
-                logger.debug("Received OpenAlex data: %s", data["results"][0])
-                return data["results"][0]
-            logger.debug("No results found on OpenAlex for title: %s", title)
+            for work in data.get("results") or []:
+                if accept is None or accept(work):
+                    logger.debug("Received OpenAlex data: %s", work)
+                    return work
+            logger.debug("No accepted OpenAlex result for title: %s", title)
             return None
         except Exception as e:
             logger.debug("OpenAlex API request failed for title %s: %s", title, e)

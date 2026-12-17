@@ -248,5 +248,6 @@ def parse_references(gpt_client, references: list[str], progress_fn=None) -> lis
         paper_data = parse_reference_with_gpt(gpt_client, ref)
         if paper_data:
             paper_data["ref_id"] = idx
+            paper_data["raw_reference"] = ref
             parsed_papers.append(paper_data)
     return parsed_papers

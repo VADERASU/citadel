@@ -9,14 +9,13 @@ from CITation.anomalies.gpt_relevance import (
     score_reference_mentions,
 )
 from CITation.anomalies.author_sus import find_citation_rings
-from CITation.data.citation_graph_builder import author_citation_counts
 from CITation.anomalies.issues import IssueIds
 from CITation.anomalies.detect_anomalies import (
     build_anchors_from_mention,
     mark_cited_issues,
     find_anomalies,
     generate_anomalous_json,
-    generate_scc_anomalies,
+    generate_ring_anomalies,
 )
 
 from CITation.data.process_references import process_markdown_string
@@ -90,7 +89,7 @@ def test_citation_scoring_reports_completion_while_an_earlier_context_is_running
 
 def test_sus_authors():
     citations, authors, venues = load_entities()
-    rings = find_citation_rings(author_citation_counts(citations), citations)
+    rings = find_citation_rings(citations)
 
     print(rings)
 
@@ -99,7 +98,7 @@ def test_anomalies():
     with open(data_dir / "updated_enriched.json", "r") as f:
         enriched = json.load(f)
     citations, authors, venues = load_entities()
-    rings = find_citation_rings(author_citation_counts(citations), citations)
+    rings = find_citation_rings(citations)
     anomalies = find_anomalies(enriched, rings, citations)
     print(anomalies)
 
@@ -260,7 +259,7 @@ def test_generate_anomalous_json_uses_first_anchor_page():
     assert issue["explanation"] == "Weak support."
 
 
-def test_generate_scc_anomalies_collects_all_anchor_pages_and_keeps_primary_page():
+def test_generate_ring_anomalies_collects_all_anchor_pages_and_keeps_primary_page():
     text_one = "The manuscript discusses prior work [5]."
     text_two = "Replication evidence for [5] appears later."
     citations = {
@@ -312,17 +311,12 @@ def test_generate_scc_anomalies_collects_all_anchor_pages_and_keeps_primary_page
             ],
         }
     }
-    hop1_sccs_data = {
-        "nodes": [{"id": "author-1", "group": 1}],
-        "links": [],
-    }
-
-    anomalies = generate_scc_anomalies(
+    anomalies = generate_ring_anomalies(
         citations,
         enriched,
         flagged_citation_keys=set(),
         issue_ids=IssueIds(),
-        author_to_group={n["id"]: n["group"] for n in hop1_sccs_data["nodes"]},
+        rings={},
         manuscript_authors={
             a for c in citations.values() if c.get("hop") == 0 for a in c["author"]
         },
@@ -383,7 +377,7 @@ def test_find_anomalies_issue_ids_are_unique_across_checks():
         "citation-2": {"hop": 1, "author": ["ring"]},
         "citation-3": {"hop": 1, "author": ["b"]},
     }
-    rings = {"ring": 1}
+    rings = {"ring": 2}
     issue_ids = IssueIds()
 
     issues = find_anomalies(enriched, rings, citations, issue_ids)["identifiedIssue"]
@@ -405,9 +399,9 @@ def generate_statistical_anomalies_stub(issue_ids):
 
 
 def test_ring_flags_match_for_new_and_existing_issues():
-    """A reference with one ring author on the manuscript and one off it is
-    both a self-citation and a ring, whether or not it already has a
-    low-relevance issue."""
+    """A reference with a manuscript author and an author who cites the
+    manuscript authors back is both a self-citation and a ring, whether or not
+    it already has a low-relevance issue."""
     weak = {"text": "x", "page": 1, "relevance_score": 2, "assessment": "Weak."}
     enriched = {
         "1": {"citation_key": "citation-1", "reference_mentions": [weak]},
@@ -422,7 +416,7 @@ def test_ring_flags_match_for_new_and_existing_issues():
         "citation-1": {"hop": 1, "author": both},
         "citation-2": {"hop": 1, "author": both},
     }
-    rings = {"me": 1, "other": 1}
+    rings = {"other": 2}
 
     issues = find_anomalies(enriched, rings, citations)["identifiedIssue"]
 
@@ -432,3 +426,112 @@ def test_ring_flags_match_for_new_and_existing_issues():
         (["citation-1"], "lowRelevancy", {"citationRing": True, "selfCitation": True}),
         (["citation-2"], "selfCitation", {"citationRing": True, "selfCitation": True}),
     ]
+
+
+def _paper(hop, authors, cites=(), **fields):
+    return {
+        "hop": hop,
+        "author": list(authors),
+        "enriched_references": [{"citation_key": key} for key in cites],
+        **fields,
+    }
+
+
+def test_co_authors_citing_their_own_papers_are_not_a_ring():
+    """Most old ring flags: one team's paper citing the team's earlier papers."""
+    citations = {
+        "citation-0": _paper(0, ["me"], ["citation-1"]),
+        "citation-1": _paper(1, ["a", "b", "c"], ["citation-2", "citation-3"]),
+        "citation-2": _paper(2, ["a", "b"]),
+        "citation-3": _paper(2, ["b", "c"]),
+    }
+    assert find_citation_rings(citations) == {}
+
+
+def test_cited_authors_citing_each_other_are_not_a_ring():
+    """Two cited groups citing each other say nothing about the manuscript."""
+    citations = {
+        "citation-0": _paper(0, ["me"], ["citation-1", "citation-2"]),
+        "citation-1": _paper(1, ["a"], ["citation-2", "citation-3"]),
+        "citation-2": _paper(1, ["b"], ["citation-1", "citation-4"]),
+        "citation-3": _paper(2, ["b"]),
+        "citation-4": _paper(2, ["a"]),
+    }
+    assert find_citation_rings(citations) == {}
+
+
+def test_cited_authors_who_cite_the_manuscript_authors_back_are_a_ring():
+    citations = {
+        "citation-0": _paper(0, ["me", "co"], ["citation-1", "citation-2"]),
+        # Two papers by manuscript authors (one listed twice): a ring.
+        "citation-1": _paper(
+            1, ["a", "b"], ["citation-3", "citation-4", "citation-4"]
+        ),
+        # One: ordinary.
+        "citation-2": _paper(1, ["c"], ["citation-3"]),
+        "citation-3": _paper(2, ["me"]),
+        "citation-4": _paper(2, ["co", "z"]),
+    }
+    assert find_citation_rings(citations) == {"a": 2, "b": 2}
+
+
+def test_citations_back_leave_out_shared_and_manuscript_authors():
+    """Counting every citation below would give a 4 and x 2."""
+    citations = {
+        "citation-0": _paper(0, ["me", "co"], ["citation-1", "citation-2"]),
+        # x co-wrote citation-3 with a manuscript author.
+        "citation-1": _paper(1, ["a", "x"], ["citation-3", "citation-4"]),
+        # A manuscript author's own paper.
+        "citation-2": _paper(1, ["a", "co"], ["citation-3", "citation-4"]),
+        "citation-3": _paper(2, ["me", "x"]),
+        "citation-4": _paper(2, ["me"]),
+    }
+    assert find_citation_rings(citations) == {}
+
+
+def test_self_citation_is_flagged_without_a_ring():
+    citations = {
+        "citation-0": _paper(0, ["me", "co"], ["citation-1", "citation-2"]),
+        "citation-1": _paper(1, ["a", "co"], cite_number=1, title="Ours"),
+        "citation-2": _paper(1, ["b"], cite_number=2, title="Theirs"),
+    }
+    authors = [{"id": "co", "standardized_name": "Co Author"}]
+
+    issues = find_anomalies({}, {}, citations, authors=authors)["identifiedIssue"]
+
+    assert [(i["paper"], i["category"]["name"]) for i in issues] == [
+        (["citation-1"], "selfCitation")
+    ]
+    assert issues[0]["category"]["options"] == {
+        "citationRing": False,
+        "selfCitation": True,
+    }
+    assert issues[0]["explanation"] == (
+        "[1] Self-citation (hop-1 reference).\n"
+        "Manuscript authors on this reference: Co Author.\n"
+        'Title: "Ours"'
+    )
+
+
+def test_ring_explanation_names_who_cites_back_and_how_often():
+    citations = {
+        "citation-0": _paper(0, ["me"], ["citation-1"]),
+        "citation-1": _paper(1, ["a", "me", "b"], cite_number=4, title="Both"),
+    }
+    authors = [
+        {"id": "me", "standardized_name": "Me Myself"},
+        {"id": "a", "standardized_name": "Ann Other"},
+        {"id": "b", "standardized_name": "Bo Third"},
+    ]
+
+    issues = find_anomalies({}, {"a": 3, "b": 2}, citations, authors=authors)
+
+    assert issues["identifiedIssue"][0]["explanation"] == (
+        "[4] Self-citation and citation ring (hop-1 reference).\n"
+        "Manuscript authors on this reference: Me Myself.\n"
+        "The manuscript cites this paper, and its authors have cited the "
+        "manuscript authors' work: Ann Other (3 times), Bo Third (2 times).\n"
+        "Counted among the references and the papers they cite, leaving out "
+        "citations between papers that share an author.\n"
+        'Title: "Both"'
+    )

@@ -60,3 +60,61 @@ test("highlights the matched characters even when the marker has its own coordin
     range.mockRestore();
   }
 });
+
+// Ranges measure one unit per character, laid end to end across the layer's text.
+const mockRanges = (layer) => {
+  const nodes = Array.from(layer.querySelectorAll("span")).map(span => span.firstChild);
+  const offsetOf = node => nodes.slice(0, nodes.indexOf(node)).reduce((sum, n) => sum + n.length, 0);
+  return jest.spyOn(document, "createRange").mockImplementation(() => {
+    let startNode;
+    let start;
+    let end;
+    return {
+      setStart(node, index) {
+        startNode = node;
+        start = index;
+      },
+      setEnd(node, index) {
+        end = index;
+      },
+      getBoundingClientRect() {
+        return { left: offsetOf(startNode) + start, top: 30, width: end - start, height: 8 };
+      },
+    };
+  });
+};
+
+test("highlights the part of a sentence on this page up to where it runs onto the next", () => {
+  const before = "Do they warrant scrutiny? ";
+  const onPage = "When reviewers cannot inspect manuscripts meticulously, problems slip through, "
+    + "and reliance on retracted";
+  const layer = document.createElement("div");
+  layer.innerHTML = `<span>${before}${onPage}</span><span>Manuscript submitted to ACM</span>`;
+  const range = mockRanges(layer);
+
+  try {
+    const anchor = { sentence: `${onPage} sources [3].`, ref_label: "[3]" };
+    const { passage } = resolveReviewAnchor(anchor, layer, pageRect, true);
+
+    expect(passage).toEqual([{ x: before.length, y: 30, width: onPage.length, height: 8 }]);
+  } finally {
+    range.mockRestore();
+  }
+});
+
+test("highlights the end of a sentence that started on the page before", () => {
+  const onPage = "papers that their own authors withdrew after publication [3].";
+  const layer = document.createElement("div");
+  layer.innerHTML = `<span>${onPage} Each check is simple.</span>`;
+  const range = mockRanges(layer);
+
+  try {
+    const anchor = { sentence: `Reviewers miss reliance on retracted ${onPage}`, ref_label: "[3]" };
+    const { passage } = resolveReviewAnchor(anchor, layer, pageRect, true);
+
+    // Matched by letters and digits, so the closing "]." is left out.
+    expect(passage).toEqual([{ x: 0, y: 30, width: onPage.indexOf("3]") + 1, height: 8 }]);
+  } finally {
+    range.mockRestore();
+  }
+});

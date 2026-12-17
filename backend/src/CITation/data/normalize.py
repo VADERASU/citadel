@@ -1,5 +1,16 @@
 """Normalized keys for matching identifiers and names across sources."""
 
+import re
+import unicodedata
+from typing import NamedTuple
+
+# Letters that NFKD doesn't split into a base letter plus an accent.
+_UNSPLIT_LETTERS = str.maketrans(
+    {"ı": "i", "ł": "l", "Ł": "L", "ø": "o", "Ø": "O", "đ": "d", "Đ": "D",
+     "æ": "ae", "Æ": "AE", "œ": "oe", "Œ": "OE"}
+)
+_NAME_SUFFIXES = {"jr", "sr", "ii", "iii", "iv"}
+
 _DOI_PREFIXES = (
     "https://doi.org/",
     "http://doi.org/",
@@ -32,3 +43,47 @@ def normalize_orcid(orcid):
 def normalize_name(name):
     """Case/whitespace-insensitive key for name matching."""
     return " ".join(name.split()).casefold() if name else None
+
+
+def fold(text):
+    """Text without case, accents or punctuation, for comparing loosely.
+
+    'Uzabacı' and 'UZABACI' -> 'uzabaci'; 'Thinking, Fast and Slow' ->
+    'thinking fast and slow'; 'Smith-Renner' -> 'smith renner'.
+    """
+    if not text:
+        return ""
+    text = unicodedata.normalize("NFKD", str(text).translate(_UNSPLIT_LETTERS))
+    text = "".join(c for c in text if not unicodedata.combining(c)).casefold()
+    return " ".join(re.sub(r"[\W_]+", " ", text).split())
+
+
+class PersonName(NamedTuple):
+    given: list[str]  # given names and initials, in order
+    surname: str
+    surname_keys: frozenset[str]  # the surname and, if hyphenated, its parts
+
+
+def name_parts(name):
+    """A person's name split into given names and surname, folded.
+
+    'Rahul K. Arora' -> (['rahul', 'k'], 'arora', {'arora'}), and 'Arora,
+    Rahul K.' is read the same way. A hyphenated word counts as one name
+    ('Ling-Xi' -> 'lingxi'), and a hyphenated surname also keys on its parts,
+    so 'Smith-Renner' can match 'Smith'.
+    """
+    empty = PersonName([], "", frozenset())
+    if not name:
+        return empty
+    if name.count(",") == 1:
+        surname, given = name.split(",")
+        name = f"{given} {surname}"
+    words = [fold(word).split() for word in name.split()]
+    words = [parts for parts in words if parts]
+    while len(words) > 1 and "".join(words[-1]) in _NAME_SUFFIXES:
+        words.pop()
+    if not words:
+        return empty
+    *given, surname = words
+    keys = {"".join(surname)} | {part for part in surname if len(part) > 1}
+    return PersonName(["".join(parts) for parts in given], "".join(surname), frozenset(keys))

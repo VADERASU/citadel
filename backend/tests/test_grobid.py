@@ -201,3 +201,86 @@ def test_parse_tei_references_recovers_ref_id_from_fulltext_label_map():
     assert parsed_refs[0]["title"] == "Peer review and the publication process"
     assert parsed_refs[1]["ref_id"] == 3
     assert parsed_refs[1]["title"] == "Post retraction citations in context"
+
+
+def _fulltext(body, figure_caption=""):
+    """A fulltext TEI whose figure's image is on page 2, from y=84 to y=295."""
+    return f"""
+    <TEI xmlns="http://www.tei-c.org/ns/1.0">
+      <text>
+        <body>{body}</body>
+        <back>
+          <figure><figDesc>{figure_caption}</figDesc>
+            <graphic coords="2,55.69,84.68,374.62,210.91" type="bitmap"/>
+          </figure>
+        </back>
+      </text>
+    </TEI>
+    """
+
+
+# The manuscript's own Fig. 1: GROBID left the figure without a caption, ended
+# the paragraph with it, and put the rest of the sentence in a new paragraph.
+MISPLACED_CAPTION = (
+    '<p>Problems slip through: statistical inconsistencies <ref type="bibr" '
+    'coords="1,111.53,524.57,14.99,8.84" target="#b19">[21]</ref> and reliance '
+    'on retracted Fig. <ref type="figure" coords="2,61.35,311.15,3.07,4.10">1'
+    "</ref>. Citadel is a peer review interface. Together, these views help "
+    "reviewers.</p>"
+    '<p>sources <ref type="bibr" coords="2,78.88,385.09,10.46,8.84" '
+    'target="#b1">[3]</ref>. Each check is straightforward.</p>'
+)
+
+
+def test_caption_read_as_body_text_is_removed_and_the_sentence_rejoined():
+    mentions = parse_citation_mentions(_fulltext(MISPLACED_CAPTION))
+
+    text = (
+        "Problems slip through: statistical inconsistencies [21] and reliance "
+        "on retracted sources [3]. Each check is straightforward."
+    )
+    assert [m["text"] for m in mentions[21]] == [text]
+    assert [m["text"] for m in mentions[3]] == [text]
+    occurrence = mentions[3][0]["occurrences"][0]
+    assert text[occurrence["char_offset"] :].startswith("[3]")
+
+
+def test_caption_text_stays_when_the_figure_has_its_own_caption():
+    tei = _fulltext(MISPLACED_CAPTION, figure_caption="Fig. 1. Citadel.")
+
+    assert "Fig. 1. Citadel is" in parse_citation_mentions(tei)[21][0]["text"]
+
+
+def test_in_text_figure_references_away_from_the_image_stay():
+    """An in-text "Figure 1." looks like a caption label, but sits in the body
+    text, far from the image."""
+    body = (
+        '<p>The interface is shown in Figure <ref type="figure" '
+        'coords="2,61.35,370.00,3.07,4.10">1</ref>. It cites <ref type="bibr" '
+        'target="#b1">[2]</ref>.</p>'
+    )
+
+    assert parse_citation_mentions(_fulltext(body))[2][0]["text"] == (
+        "The interface is shown in Figure 1. It cites [2]."
+    )
+
+
+def test_only_paragraphs_split_mid_sentence_are_joined():
+    body = (
+        '<p>Two parts: (1) the first <ref type="bibr" target="#b0">[1]</ref>;</p>'
+        "<p>(2) the second.</p>"
+        '<p>Items end with a semicolon <ref type="bibr" target="#b3">[4]</ref>;</p>'
+        "<p>and the next starts in lowercase.</p>"
+        '<p>A sentence that ends <ref type="bibr" target="#b1">[2]</ref>.</p>'
+        "<p>t-tests start this paragraph.</p>"
+        '<p>A sentence cut by a page <ref type="bibr" target="#b2">[3]</ref> break'
+        "</p><p>continues here.</p>"
+    )
+    mentions = parse_citation_mentions(_fulltext(body))
+
+    assert mentions[1][0]["text"] == "Two parts: (1) the first [1];"
+    assert mentions[4][0]["text"] == "Items end with a semicolon [4];"
+    assert mentions[2][0]["text"] == "A sentence that ends [2]."
+    assert (
+        mentions[3][0]["text"] == "A sentence cut by a page [3] break continues here."
+    )

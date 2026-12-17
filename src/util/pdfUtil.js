@@ -156,15 +156,34 @@ export const findTextInLayer = (layer, text, origin, near = null, isPassage = fa
     const rects = findTextRanges(index, target, origin, near);
     if (rects.length) return rects;
 
-    // An excerpt that continues onto the next page can still be located by its prefix.
+    // A sentence that runs onto the next page, or starts on the one before,
+    // is located by the longest part of it on this page.
     if (mode === "letters") {
-      for (let length = target.length - 10; length >= 40; length -= 10) {
-        const prefix = findTextRanges(index, target.slice(0, length), origin, near);
-        if (prefix.length) return prefix;
-      }
+      const prefix = longestPart(index.text, target, length => target.slice(0, length));
+      const suffix = longestPart(index.text, target, length => target.slice(-length));
+      const part = prefix.length >= suffix.length ? prefix : suffix;
+      if (part) return findTextRanges(index, part, origin, near);
     }
   }
   return [];
+};
+
+// The longest part(length) of at least 40 characters that occurs in text, or "".
+// If a part occurs, so do the shorter ones, so a binary search finds it.
+const longestPart = (text, target, part) => {
+  let found = "";
+  let low = 40;
+  let high = target.length - 1;
+  while (low <= high) {
+    const length = Math.floor((low + high) / 2);
+    if (text.includes(part(length))) {
+      found = part(length);
+      low = length + 1;
+    } else {
+      high = length - 1;
+    }
+  }
+  return found;
 };
 
 // Function to find the bounding box for a specific citation (e.g. "[14]") within text items

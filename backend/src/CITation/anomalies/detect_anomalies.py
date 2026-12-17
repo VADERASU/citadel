@@ -238,27 +238,22 @@ def generate_anomalous_json(enriched_papers, issue_ids):
     return anomalous_json
 
 
-def ring_members(citation, author_to_group, manuscript_authors):
-    """Split a reference's authors who are in a flagged citation ring.
+def ring_members(citation, rings, manuscript_authors):
+    """The authors that make a reference a self-citation or part of a ring.
 
-    Returns (self_ids, ring_ids): ring members who are also authors of the
-    manuscript (a self-citation), and the other ring members (a citation ring).
-    Both are empty if none of its authors is in a ring.
+    Returns (self_ids, ring_ids): its authors who are also authors of the
+    manuscript, and its authors who cite the manuscript authors' work back
+    (see author_sus.find_citation_rings). Both are empty for most references.
     """
-    self_ids, ring_ids = [], []
-    for author_id in citation.get("author", []):
-        if author_to_group.get(author_id, 0):
-            (self_ids if author_id in manuscript_authors else ring_ids).append(
-                author_id
-            )
+    authors = citation.get("author", [])
+    self_ids = [a for a in authors if a in manuscript_authors]
+    ring_ids = [a for a in authors if a in rings and a not in manuscript_authors]
     return self_ids, ring_ids
 
 
-def update_anomalous_with_hop1_sccs(
-    anomalous_data, citations, author_to_group, manuscript_authors
-):
+def update_ring_options(anomalous_data, citations, rings, manuscript_authors):
     """Set the selfCitation / citationRing options on existing issues whose
-    reference has authors in a flagged citation ring (see ring_members).
+    reference is a self-citation or in a ring (see ring_members).
     Updates ``anomalous_data`` in place and returns it.
     """
     for issue in anomalous_data["identifiedIssue"]:
@@ -268,35 +263,39 @@ def update_anomalous_with_hop1_sccs(
             if citation is None:
                 logger.warning("Citation %s not found. Skipping.", cited_paper_id)
                 continue
-            self_ids, ring_ids = ring_members(
-                citation, author_to_group, manuscript_authors
-            )
+            self_ids, ring_ids = ring_members(citation, rings, manuscript_authors)
             if self_ids:
                 options["selfCitation"] = True
             if ring_ids:
                 options["citationRing"] = True
-            if self_ids or ring_ids:
-                logger.debug(
-                    "%s: ring members on the manuscript %s, others %s.",
-                    cited_paper_id,
-                    self_ids,
-                    ring_ids,
-                )
     return anomalous_data
 
 
-def generate_scc_anomalies(
+def _name_list(author_ids, names, counts=None):
+    """Authors' names joined with commas, each followed by "(N times)" when
+    ``counts`` is given."""
+    parts = []
+    for author_id in author_ids:
+        name = names.get(author_id) or author_id
+        parts.append(f"{name} ({counts[author_id]} times)" if counts else name)
+    return ", ".join(parts)
+
+
+def generate_ring_anomalies(
     citations,
     enriched_papers,
     flagged_citation_keys,
     issue_ids,
-    author_to_group,
+    rings,
     manuscript_authors,
+    author_names=None,
 ):
+    """One issue per hop-1 reference that is a self-citation or in a citation
+    ring (see ring_members) and has no issue yet.
+
+    ``author_names`` maps author ids to the names the explanation shows.
     """
-    Create anomalies for citation rings/self-citations based on SCC data,
-    even if the citations don't have low relevancy scores.
-    """
+    author_names = author_names or {}
     anomalous_issues = []
 
     # Build a lookup from citation_key to enriched paper data
@@ -306,7 +305,6 @@ def generate_scc_anomalies(
         if ck:
             citation_key_to_paper[ck] = paper
 
-    # Check each hop-1 citation for SCC involvement
     for citation_key, citation in citations.items():
         hop = citation.get("hop")
         if hop != 1:
@@ -316,9 +314,7 @@ def generate_scc_anomalies(
         if citation_key in flagged_citation_keys:
             continue
 
-        self_ids, ring_ids = ring_members(
-            citation, author_to_group, manuscript_authors
-        )
+        self_ids, ring_ids = ring_members(citation, rings, manuscript_authors)
         is_self_citation = bool(self_ids)
         is_citation_ring = bool(ring_ids)
 
@@ -334,25 +330,34 @@ def generate_scc_anomalies(
 
             cite_number = citation.get("cite_number", "?")
             title = short_title(citation.get("title"))
-            if is_self_citation:
-                explanation = (
-                    f"[{cite_number}] Self-citation detected (hop-{hop} reference).\n"
-                    f"{len(self_ids)} author(s) of this reference are also authors of the manuscript being reviewed.\n"
-                    f'Title: "{title}"'
-                )
+            if is_self_citation and is_citation_ring:
+                kind = "Self-citation and citation ring"
+            elif is_self_citation:
+                kind = "Self-citation"
             else:
-                explanation = (
-                    f"[{cite_number}] Citation ring pattern detected (hop-{hop} reference).\n"
-                    f"Authors of this paper show unusually high mutual citation rates with manuscript authors.\n"
-                    f'Title: "{title}"'
+                kind = "Citation ring"
+            lines = [f"[{cite_number}] {kind} (hop-{hop} reference)."]
+            if is_self_citation:
+                lines.append(
+                    "Manuscript authors on this reference: "
+                    f"{_name_list(self_ids, author_names)}."
                 )
+            if is_citation_ring:
+                lines += [
+                    "The manuscript cites this paper, and its authors have cited "
+                    "the manuscript authors' work: "
+                    f"{_name_list(ring_ids, author_names, rings)}.",
+                    "Counted among the references and the papers they cite, "
+                    "leaving out citations between papers that share an author.",
+                ]
+            lines.append(f'Title: "{title}"')
 
             anomalous_issues.append(
                 make_issue(
                     issue_ids.next(),
                     "selfCitation" if is_self_citation else "citationRing",
                     "Self Citation" if is_self_citation else "Citation Ring",
-                    explanation,
+                    "\n".join(lines),
                     options={
                         "citationRing": is_citation_ring,
                         "selfCitation": is_self_citation,
@@ -404,17 +409,18 @@ def generate_unreferenced_anomalies(enriched_papers, issue_ids):
     return anomalous_issues
 
 
-def find_anomalies(enriched, author_rings, citations, issue_ids=None):
-    """All citation issues: low relevance, then citation rings / self-citations
-    not already flagged, then unreferenced entries not already flagged.
+def find_anomalies(enriched, rings, citations, issue_ids=None, authors=()):
+    """All citation issues: low relevance, then self-citations and citation
+    rings not already flagged, then unreferenced entries not already flagged.
 
-    ``author_rings`` maps authors in a flagged citation ring to the ring's id
-    (see author_sus.find_citation_rings). Pass ``issue_ids`` to share id
-    numbering with other checks run after this one (e.g. the statistical
-    checks).
+    ``rings`` maps reference authors who cite the manuscript authors' work
+    back to how often (see author_sus.find_citation_rings). ``authors`` (the
+    author entities) supplies the names in explanations. Pass ``issue_ids`` to
+    share id numbering with other checks run after this one (e.g. the
+    statistical checks).
     """
     issue_ids = issue_ids or IssueIds()
-    author_to_group = author_rings
+    author_names = {a["id"]: a.get("standardized_name") for a in authors}
     # Only manuscript (hop-0) authors count as "self" for self-citation.
     manuscript_authors = {
         author_id
@@ -424,9 +430,7 @@ def find_anomalies(enriched, author_rings, citations, issue_ids=None):
     }
 
     anomalous_data = generate_anomalous_json(enriched, issue_ids)
-    update_anomalous_with_hop1_sccs(
-        anomalous_data, citations, author_to_group, manuscript_authors
-    )
+    update_ring_options(anomalous_data, citations, rings, manuscript_authors)
 
     def flagged_citation_keys():
         return {
@@ -435,16 +439,16 @@ def find_anomalies(enriched, author_rings, citations, issue_ids=None):
             for paper_key in issue.get("paper", [])
         }
 
-    # Generate additional anomalies for SCCs not already flagged
-    scc_anomalies = generate_scc_anomalies(
+    ring_anomalies = generate_ring_anomalies(
         citations,
         enriched,
         flagged_citation_keys(),
         issue_ids,
-        author_to_group,
+        rings,
         manuscript_authors,
+        author_names,
     )
-    anomalous_data["identifiedIssue"].extend(scc_anomalies)
+    anomalous_data["identifiedIssue"].extend(ring_anomalies)
 
     # Skip papers that already have an anomaly so we don't double-flag.
     flagged = flagged_citation_keys()
